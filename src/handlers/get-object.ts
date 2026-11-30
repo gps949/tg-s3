@@ -49,12 +49,19 @@ export async function purgeR2Cache(env: Env, bucket: string, key: string): Promi
   } catch { /* best effort */ }
 }
 
-// R2 Cache: clean orphaned entries (D1 source deleted or ETag mismatch)
+const R2_GC_PREF_CHAT = '__system__';
+const R2_GC_CURSOR_KEY = 'r2_cache_gc_cursor';
+
+// R2 Cache: clean orphaned entries (D1 source deleted or ETag mismatch).
+// Each run checks at most `limit` entries and resumes from the cursor saved by the
+// previous run, so the whole cache is covered over successive cron runs instead of
+// only ever looking at the first `limit` keys.
 export async function cleanR2Cache(env: Env, store: MetadataStore, limit = 20): Promise<number> {
   if (!env.CACHE) return 0;
   let cleaned = 0;
   try {
-    const listed = await env.CACHE.list({ limit });
+    const cursor = (await store.getUserPref(R2_GC_PREF_CHAT, R2_GC_CURSOR_KEY)) || undefined;
+    const listed = await env.CACHE.list({ limit, cursor });
     for (const obj of listed.objects) {
       const parsed = parseR2CacheKey(obj.key);
       if (!parsed) { await env.CACHE.delete(obj.key); cleaned++; continue; }
@@ -64,6 +71,8 @@ export async function cleanR2Cache(env: Env, store: MetadataStore, limit = 20): 
         cleaned++;
       }
     }
+    // Truncated: continue after this page next run. Finished: start over from the beginning.
+    await store.setUserPref(R2_GC_PREF_CHAT, R2_GC_CURSOR_KEY, listed.truncated ? listed.cursor : '');
   } catch { /* R2 unavailable */ }
   return cleaned;
 }
