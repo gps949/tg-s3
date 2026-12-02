@@ -80,7 +80,7 @@ export async function cleanR2Cache(env: Env, store: MetadataStore, limit = 20): 
     // The entry may have been refreshed since list() ran; re-check the live
     // object and only delete it if it is still stale.
     const head = await env.CACHE.head(obj.key);
-    if (!head) continue;
+    if (!head || head.version !== obj.version) continue;
     if (dbObj && head.customMetadata?.etag === dbObj.etag) continue;
     await env.CACHE.delete(obj.key);
     cleaned++;
