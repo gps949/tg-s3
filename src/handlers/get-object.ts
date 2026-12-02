@@ -49,22 +49,44 @@ export async function purgeR2Cache(env: Env, bucket: string, key: string): Promi
   } catch { /* best effort */ }
 }
 
-// R2 Cache: clean orphaned entries (D1 source deleted or ETag mismatch)
+const R2_GC_PREF_CHAT = '__system__';
+const R2_GC_CURSOR_KEY = 'r2_cache_gc_cursor';
+
+// R2 Cache: clean orphaned entries (D1 source deleted or ETag mismatch).
+// Each run checks at most `limit` entries and resumes from the cursor saved by the
+// previous run, so the whole cache is covered over successive cron runs instead of
+// only ever looking at the first `limit` keys.
 export async function cleanR2Cache(env: Env, store: MetadataStore, limit = 20): Promise<number> {
   if (!env.CACHE) return 0;
   let cleaned = 0;
+  const savedCursor = (await store.getUserPref(R2_GC_PREF_CHAT, R2_GC_CURSOR_KEY)) || undefined;
+  let listed: R2Objects;
   try {
-    const listed = await env.CACHE.list({ limit });
-    for (const obj of listed.objects) {
-      const parsed = parseR2CacheKey(obj.key);
-      if (!parsed) { await env.CACHE.delete(obj.key); cleaned++; continue; }
-      const dbObj = await store.getObject(parsed.bucket, parsed.key);
-      if (!dbObj || dbObj.etag !== obj.customMetadata?.etag) {
-        await env.CACHE.delete(obj.key);
-        cleaned++;
-      }
-    }
-  } catch { /* R2 unavailable */ }
+    // customMetadata must be requested explicitly, or the ETag check below
+    // compares against undefined and deletes valid cache entries.
+    listed = await env.CACHE.list({ limit, cursor: savedCursor, include: ['customMetadata'] });
+  } catch (err) {
+    // R2 can reject a saved cursor (e.g. it expired). Retry once from the
+    // beginning; if that fails too, let the error reach the cron logger
+    // instead of retrying the same bad cursor on every run.
+    if (!savedCursor) throw err;
+    listed = await env.CACHE.list({ limit, include: ['customMetadata'] });
+  }
+  for (const obj of listed.objects) {
+    const parsed = parseR2CacheKey(obj.key);
+    if (!parsed) { await env.CACHE.delete(obj.key); cleaned++; continue; }
+    const dbObj = await store.getObject(parsed.bucket, parsed.key);
+    if (dbObj && dbObj.etag === obj.customMetadata?.etag) continue;
+    // The entry may have been refreshed since list() ran; re-check the live
+    // object and only delete it if it is still stale.
+    const head = await env.CACHE.head(obj.key);
+    if (!head || head.version !== obj.version) continue;
+    if (dbObj && head.customMetadata?.etag === dbObj.etag) continue;
+    await env.CACHE.delete(obj.key);
+    cleaned++;
+  }
+  // Truncated: continue after this page next run. Finished: start over from the beginning.
+  await store.setUserPref(R2_GC_PREF_CHAT, R2_GC_CURSOR_KEY, listed.truncated ? listed.cursor : '');
   return cleaned;
 }
 
